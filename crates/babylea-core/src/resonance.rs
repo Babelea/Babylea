@@ -5,7 +5,9 @@
 //! 4. Deterministic Speculative Span Splice (`k-token` chunk fast-forward)
 //! 5. Ghost-Logit Spreading Activation + Soft Associative Priming Field
 
-use crate::associative::{AssociativeHit, AssociativePrimingField, spread_ghost_logits};
+use crate::associative::{
+    AssociativeHit, AssociativePrimingField, compute_epistemic_mode_weights, spread_ghost_logits,
+};
 use crate::scope_ac::{EntityScopeMatcher, ScopedEntityMatch};
 use crate::shard::{BibaTier, SpanStore};
 use crate::vocab::{VocabProjection, trim_leading_ascii_space};
@@ -104,6 +106,8 @@ pub struct StepReport {
     pub associative_hits: usize,
     /// Number of deterministic speculative splice tokens queued for single-batch fast-forward.
     pub queued_splice_tokens: usize,
+    /// Dynamically arbitrated associative priming gain (`0.0` when muted inside Signed spans).
+    pub associative_gain: f32,
 }
 
 /// Per-turn stateful session with pre-allocated scratch buffers for zero-allocation decode steps.
@@ -373,6 +377,7 @@ impl TurnSession {
 
         // 3. Scoped Active Verified Span Continuation Guidance
         let mut locked_span_id_and_offset: Option<(u32, usize)> = None;
+        let mut any_verified_trigger = false;
         for &nid in &self.working_spans {
             let Some(sp) = store.span(nid) else {
                 continue;
@@ -387,6 +392,7 @@ impl TurnSession {
                 sp.trigger_prefix.as_bytes(),
                 sp.active_value.as_bytes(),
             ) {
+                any_verified_trigger = true;
                 vocab.write_matching_continuations(
                     rem_bytes,
                     emitted_empty,
@@ -409,8 +415,17 @@ impl TurnSession {
             }
         }
 
-        // 4. Soft Associative Priming Field
-        self.priming.apply_to_logits(logits);
+        // 4. Epistemic Mode Blender + Soft Associative Priming Field
+        let tail_mass = compute_tail_mass_ratio(&self.scratch_ranked, calibrated_std);
+        let mode_w = compute_epistemic_mode_weights(
+            locked_span_id_and_offset.is_some(),
+            any_verified_trigger,
+            top_k_entropy,
+            tail_mass,
+        );
+        report.associative_gain = mode_w.associative_gain;
+        self.priming
+            .apply_to_logits_scaled(logits, mode_w.associative_gain);
         self.priming.step_decay(self.config.priming_retention);
 
         // 5. Deterministic Speculative Span Splice (`k-token` chunk fast-forward)
@@ -776,4 +791,28 @@ fn match_scoped_active_remainder_bytes<'a>(
     } else {
         None
     }
+}
+
+fn compute_tail_mass_ratio(ranked: &[(u32, f32)], scale_std: f32) -> f32 {
+    if ranked.len() <= 4 {
+        return 0.0;
+    }
+    let inv_s = if scale_std > 1e-6 {
+        1.0 / scale_std
+    } else {
+        1.0
+    };
+    let max_z = ranked[0].1;
+    let mut head = 0.0f32;
+    let mut tail = 0.0f32;
+    for (i, &(_, z)) in ranked.iter().enumerate() {
+        let w = ((z - max_z) * inv_s).exp();
+        if i < 3 {
+            head += w;
+        } else {
+            tail += w;
+        }
+    }
+    let tot = head + tail;
+    if tot > 0.0 { tail / tot } else { 0.0 }
 }
