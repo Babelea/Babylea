@@ -489,6 +489,16 @@ impl CsrAssocGraph {
         self.targets.len()
     }
 
+    #[must_use]
+    pub fn out_degree(&self, node: u32) -> usize {
+        let idx = node as usize;
+        if idx + 1 < self.row_offsets.len() {
+            (self.row_offsets[idx + 1] - self.row_offsets[idx]) as usize
+        } else {
+            0
+        }
+    }
+
     /// Reinforces an associative transition `(src -> dst)` when downstream SLM entropy drops.
     pub fn reinforce_stigmergy(&mut self, src: u32, dst: u32, delta_q8: u8) {
         let entry = self.stigmergy_delta.entry((src, dst)).or_insert(0);

@@ -10,9 +10,12 @@ pub mod associative;
 pub mod resonance;
 pub mod scope_ac;
 pub mod shard;
+pub mod stigmergy_wal;
 pub mod vocab;
 
-pub use associative::{AssociativeHit, AssociativePrimingField};
+pub use associative::{
+    AssociativeHit, AssociativePrimingField, EpistemicModeWeights, compute_epistemic_mode_weights,
+};
 pub use resonance::{PrefillMode, ResonanceConfig, StepReport, TurnSession};
 pub use scope_ac::{EntityScopeMatcher, ScopedEntityMatch};
 pub use shard::{
@@ -20,6 +23,7 @@ pub use shard::{
     FactSpan, MotifLshIndex, ShardError, SpanStore, crc32_ieee, extract_relational_skeleton,
     motif_hamming, motif_simhash_from_text, structural_simhash64,
 };
+pub use stigmergy_wal::{StigWalError, StigWalOp, StigmergyWal, WalReplayReport};
 pub use vocab::VocabProjection;
 
 #[cfg(test)]
@@ -515,5 +519,167 @@ mod tests {
             sess.accept_token(&vp, 10);
         }
         assert_eq!(sess.scratch_capacities(), caps_before);
+    }
+
+    #[test]
+    fn phase4_epistemic_mode_blender_mutes_priming_inside_signed_spans() {
+        let mut store = sample_store();
+        let vp = VocabProjection::bind(&[
+            "the",
+            "is",
+            " ",
+            "uketori",
+            "cache",
+            "surrogate",
+            "preventive",
+            "v0.7.0",
+        ]);
+        let mut sess = TurnSession::new(ResonanceConfig::default());
+        // Prepare turn pre-primes "preventive" / "surrogate" into the priming field
+        sess.prepare_turn(
+            &store,
+            &vp,
+            "Babelea-preview L1-Cache-Coherency",
+            PrefillMode::ZeroPrefill,
+        );
+
+        // Case A: Open-ended exploration text -> associative_gain > 0.9, priming elevates "preventive"
+        sess.accept_raw_bytes(b"Thinking broadly about architecture trade-offs ");
+        let mut open_logits = vec![1.0f32, 0.9, 0.85, 0.8, 0.75, 0.1, 0.1, 0.0];
+        let base_prev = open_logits[6];
+        let rep_open = sess.guide_logits(&mut store, &vp, &mut open_logits);
+        assert!(rep_open.associative_gain >= 0.95);
+        assert!(open_logits[6] > base_prev);
+
+        // Case B: Locked inside Signed span trigger "Babelea-preview version " -> associative_gain == 0.0!
+        sess.accept_raw_bytes(b"Specifically, Babelea-preview version ");
+        let mut strict_logits = vec![1.0f32, 0.9, 0.85, 0.8, 0.75, 0.1, 0.1, 4.0];
+        let base_prev_strict = strict_logits[6];
+        let rep_strict = sess.guide_logits(&mut store, &vp, &mut strict_logits);
+        assert_eq!(rep_strict.associative_gain, 0.0);
+        assert_eq!(strict_logits[6], base_prev_strict); // Zero associative contamination!
+    }
+
+    #[test]
+    fn phase4_hub_degree_suppression_and_refractory_cooldown() {
+        let mut store = SpanStore::new();
+        let s0 = store.add_span(
+            "SeedA",
+            "k:",
+            "a",
+            vec![],
+            vec!["seeda".into()],
+            0,
+            BibaTier::Verified,
+        );
+        let s1 = store.add_span(
+            "SeedB",
+            "k:",
+            "b",
+            vec![],
+            vec!["seedb".into()],
+            0,
+            BibaTier::Verified,
+        );
+        let noisy_hub = store.add_span(
+            "GenericHub",
+            "k:",
+            "h",
+            vec![],
+            vec!["hub".into()],
+            0,
+            BibaTier::Verified,
+        );
+        let specific_target = store.add_span(
+            "SharpAnalogy",
+            "k:",
+            "s",
+            vec![],
+            vec!["sharp".into()],
+            0,
+            BibaTier::Verified,
+        );
+
+        // GenericHub has massive outgoing fan-out (degree = 25 noise nodes)
+        for i in 0..25 {
+            let dummy = store.add_span(
+                format!("Noise{i}"),
+                "k:",
+                "n",
+                vec![],
+                vec![],
+                0,
+                BibaTier::Community,
+            );
+            store.add_assoc_edge(noisy_hub, dummy, AssocEdgeKind::Causal, 200);
+        }
+        // Both SeedA and SeedB connect to GenericHub (Causal) AND SharpAnalogy (StructuralIsomorphic, deg=0)
+        store.add_assoc_edge(s0, noisy_hub, AssocEdgeKind::Causal, 220);
+        store.add_assoc_edge(s1, noisy_hub, AssocEdgeKind::Causal, 220);
+        store.add_assoc_edge(
+            s0,
+            specific_target,
+            AssocEdgeKind::StructuralIsomorphic,
+            220,
+        );
+        store.add_assoc_edge(
+            s1,
+            specific_target,
+            AssocEdgeKind::StructuralIsomorphic,
+            220,
+        );
+        store.rebuild_graph(8);
+
+        let vp = VocabProjection::bind(&["the", "is", "of", "seeda", "seedb", "sharp", "hub"]);
+        let ranked = vec![(0, 3.0), (1, 2.8), (2, 2.7), (3, 2.2), (4, 2.1)];
+        let hits = associative::spread_ghost_logits(&store, &vp, &ranked, (3, 64), &[s0, s1]);
+        assert!(!hits.is_empty());
+        // Hub-penalized spreading must rank SharpAnalogy (#1) strictly ahead of high-degree GenericHub!
+        assert_eq!(hits[0].node_id, specific_target);
+
+        // Verify 12-step refractory cooldown prevents immediate re-injection
+        let mut field = AssociativePrimingField::new();
+        field.inject_hits(&store, &vp, &hits[..1], 0.85);
+        assert!(field.is_in_cooldown(specific_target));
+        for _ in 0..11 {
+            field.step_decay(0.9);
+        }
+        assert!(field.is_in_cooldown(specific_target));
+        field.step_decay(0.9);
+        assert!(!field.is_in_cooldown(specific_target));
+    }
+
+    #[test]
+    fn phase4_stigmergy_crc32_wal_torn_tail_recovery_and_decay_compaction() {
+        let mut store = sample_store();
+        let mut wal = StigmergyWal::new_stream();
+        StigmergyWal::append_record(&mut wal, StigWalOp::Reinforce, 0, 3, 80);
+        StigmergyWal::append_record(&mut wal, StigWalOp::Reinforce, 0, 3, 40);
+        StigmergyWal::append_record(&mut wal, StigWalOp::Reinforce, 1, 2, 16);
+
+        // Simulate crash leaving 9 torn garbage bytes at tail of .bstig file
+        let mut torn_wal = wal.clone();
+        torn_wal.extend_from_slice(&[0x01, 0x50, 0, 0, 1, 0, 0, 0, 0xde]);
+
+        let rep = StigmergyWal::replay_recovering_tail(&torn_wal, store.graph_mut())
+            .expect("valid WAL header");
+        assert_eq!(rep.applied_records, 3);
+        assert_eq!(rep.discarded_tail_bytes, 9);
+        assert_eq!(store.graph().stigmergy_bonus(0, 3), 120);
+        assert_eq!(store.graph().stigmergy_bonus(1, 2), 16);
+
+        // Decay compaction (retention = 128/256 = 0.5x, then small entry decays to 0 and is GC'd)
+        let compacted = StigmergyWal::compact_with_decay(store.graph_mut(), 128);
+        assert_eq!(store.graph().stigmergy_bonus(0, 3), 60);
+        assert_eq!(store.graph().stigmergy_bonus(1, 2), 8);
+
+        let _ = StigmergyWal::compact_with_decay(store.graph_mut(), 16);
+        assert_eq!(store.graph().stigmergy_bonus(1, 2), 0); // GC'd!
+
+        // Verify compacted snapshot replays cleanly onto a fresh graph
+        let mut fresh = sample_store();
+        let rep2 = StigmergyWal::replay_recovering_tail(&compacted, fresh.graph_mut()).unwrap();
+        assert_eq!(rep2.discarded_tail_bytes, 0);
+        assert_eq!(fresh.graph().stigmergy_bonus(0, 3), 60);
     }
 }
