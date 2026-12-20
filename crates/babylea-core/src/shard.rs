@@ -1149,17 +1149,28 @@ impl SpanStore {
 
         let mut cur = 8usize;
         let span_count = read_u32(bytes, &mut cur)? as usize;
+        // Minimum wire size of 1 span in .bby1 is 3*4 + 4 + 4 + 8 + 1 = 29 bytes:
+        // reject untrusted count headers before allocating!
+        if span_count > (payload_end.saturating_sub(cur)) / 29 {
+            return Err(ShardError::Truncated);
+        }
         let mut store = Self::new();
         for _ in 0..span_count {
             let entity = read_str(bytes, &mut cur)?;
             let trigger_prefix = read_str(bytes, &mut cur)?;
             let active_value = read_str(bytes, &mut cur)?;
             let exp_len = read_u32(bytes, &mut cur)? as usize;
+            if exp_len > (payload_end.saturating_sub(cur)) / 4 {
+                return Err(ShardError::Truncated);
+            }
             let mut expired_values = Vec::with_capacity(exp_len);
             for _ in 0..exp_len {
                 expired_values.push(read_str(bytes, &mut cur)?);
             }
             let pt_len = read_u32(bytes, &mut cur)? as usize;
+            if pt_len > (payload_end.saturating_sub(cur)) / 4 {
+                return Err(ShardError::Truncated);
+            }
             let mut priming_terms = Vec::with_capacity(pt_len);
             for _ in 0..pt_len {
                 priming_terms.push(read_str(bytes, &mut cur)?);
@@ -1178,6 +1189,9 @@ impl SpanStore {
             );
         }
         let edge_count = read_u32(bytes, &mut cur)? as usize;
+        if edge_count > (payload_end.saturating_sub(cur)) / 10 {
+            return Err(ShardError::Truncated);
+        }
         for _ in 0..edge_count {
             let src = read_u32(bytes, &mut cur)?;
             let dst = read_u32(bytes, &mut cur)?;
