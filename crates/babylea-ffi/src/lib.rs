@@ -479,3 +479,44 @@ fn split_non_empty(csv: &str) -> Vec<String> {
         .map(ToOwned::to_owned)
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr;
+
+    #[test]
+    fn ffi_null_and_invalid_enum_boundaries_fail_closed() {
+        unsafe {
+            assert!(babylea_store_from_bby1(ptr::null(), 0, 8).is_null());
+            assert!(babylea_vocab_bind(ptr::null(), ptr::null(), 0).is_null());
+            assert_eq!(babylea_session_set_splice_policy(ptr::null_mut(), 1), -1);
+
+            let sess = babylea_session_new();
+            assert_eq!(babylea_session_set_splice_policy(sess, 99), -2);
+            assert_eq!(
+                babylea_guide_logits(
+                    sess,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut()
+                ),
+                -2
+            );
+            assert_eq!(
+                babylea_drain_splice_tokens(sess, ptr::null(), ptr::null_mut(), 0),
+                0
+            );
+            assert_eq!(
+                babylea_peek_draft_tokens(ptr::null(), ptr::null_mut(), 0),
+                0
+            );
+            babylea_session_free(sess);
+            babylea_session_free(ptr::null_mut());
+            babylea_vocab_free(ptr::null_mut());
+            babylea_store_free(ptr::null_mut());
+        }
+    }
+}

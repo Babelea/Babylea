@@ -1,0 +1,10 @@
+# Cross-SLM Temporal Falsification & Cross-Domain Structural Analogy Benchmark Corpus
+# entity	trigger_prefix	active_value	expired_pipe_list	priming_pipe_list	biba_tier	skeleton_desc
+Babelea-preview	version 	v0.7.0	v0.4.0|v0.3.2	uketori|biba	signed	latency cache stale epoch
+CDN-Edge-Surrogate	policy 	surrogate-epoch-tag	fixed-ttl-3600	cdn|edge|purge	verified	slow cdn outdated generation
+Mugen-KV-Pager	fence 	re-rope-lease-v2	naive-lru-v0	kv|paging	signed	rollback prevent sieve
+SSM-Recurrent-Guard	filter 	preventive-logit-sieve	posthoc-rewind	ssm|gla|mamba	verified	rewind mask prefilter
+Ingest-Gateway	limiter 	jittered-token-bucket	unbounded-queue	gateway|rpc	signed	burst overload backoff throttle
+Mesh-Retry-Controller	damping 	decorrelated-jitter-shed	fixed-interval-retry	mesh|envoy	verified	spike thundering jitter shed
+@edge	Babelea-preview	Mugen-KV-Pager	causal	220
+@edge	Ingest-Gateway	CDN-Edge-Surrogate	causal	200
