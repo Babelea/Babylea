@@ -12,6 +12,31 @@ use crate::scope_ac::{EntityScopeMatcher, ScopedEntityMatch};
 use crate::shard::{BibaTier, SpanStore};
 use crate::vocab::{VocabProjection, trim_leading_ascii_space};
 
+/// Two-stage Speculative Span Splice policy designed for both SSM/GLA (zero-rollback)
+/// and Transformer (parallel batch-verify) local SLM runtimes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SplicePolicy {
+    /// Disable speculative token queuing (`0` extra tokens queued).
+    Disabled = 0,
+    /// Queue auto-pinned `k-token` continuations ONLY for `Signed` / `Axiom` spans (zero rollback).
+    SignedExactPin = 1,
+    /// Also propose speculative draft continuations for `Verified` spans (`peek` + `commit_draft_prefix`).
+    VerifiedBatchDraft = 2,
+}
+
+impl SplicePolicy {
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Disabled),
+            1 => Some(Self::SignedExactPin),
+            2 => Some(Self::VerifiedBatchDraft),
+            _ => None,
+        }
+    }
+}
+
 /// Prefill formatting strategy tailored for diverse / experimental SLMs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -68,6 +93,8 @@ pub struct ResonanceConfig {
     pub max_priming_boost: f32,
     /// Exponential retention per decode step for soft associative priming (`default: 0.88`).
     pub priming_retention: f32,
+    /// Speculative span splice policy (`default: SplicePolicy::SignedExactPin`).
+    pub splice_policy: SplicePolicy,
 }
 
 impl Default for ResonanceConfig {
@@ -83,6 +110,7 @@ impl Default for ResonanceConfig {
             active_span_boost: 2.2,
             max_priming_boost: 0.85,
             priming_retention: 0.88,
+            splice_policy: SplicePolicy::SignedExactPin,
         }
     }
 }
@@ -408,7 +436,12 @@ impl TurnSession {
                         }
                     }
                 }
-                if sp.biba >= BibaTier::Signed && locked_span_id_and_offset.is_none() {
+                let eligible_for_splice = match self.config.splice_policy {
+                    SplicePolicy::Disabled => false,
+                    SplicePolicy::SignedExactPin => sp.biba >= BibaTier::Signed,
+                    SplicePolicy::VerifiedBatchDraft => sp.biba >= BibaTier::Verified,
+                };
+                if eligible_for_splice && locked_span_id_and_offset.is_none() {
                     let offset = sp.active_value.len() - rem_bytes.len();
                     locked_span_id_and_offset = Some((nid, offset));
                 }
@@ -418,7 +451,8 @@ impl TurnSession {
         // 4. Epistemic Mode Blender + Soft Associative Priming Field
         let tail_mass = compute_tail_mass_ratio(&self.scratch_ranked, calibrated_std);
         let mode_w = compute_epistemic_mode_weights(
-            locked_span_id_and_offset.is_some(),
+            locked_span_id_and_offset
+                .is_some_and(|(id, _)| store.span(id).is_some_and(|s| s.biba >= BibaTier::Signed)),
             any_verified_trigger,
             top_k_entropy,
             tail_mass,
@@ -468,6 +502,58 @@ impl TurnSession {
             self.rolling_bytes.drain(..needed_drop);
         }
         self.rolling_bytes.extend_from_slice(bytes);
+    }
+
+    /// Updates the session's speculative splice policy dynamically.
+    pub fn set_splice_policy(&mut self, policy: SplicePolicy) {
+        self.config.splice_policy = policy;
+        if policy == SplicePolicy::Disabled {
+            self.splice_queue.clear();
+        }
+    }
+
+    #[must_use]
+    pub fn splice_policy(&self) -> SplicePolicy {
+        self.config.splice_policy
+    }
+
+    /// Peeks currently queued draft/splice tokens without mutating the rolling window.
+    #[must_use]
+    pub fn peek_draft_tokens(&self) -> &[u32] {
+        &self.splice_queue
+    }
+
+    /// Commits the first `accepted_count` draft tokens after host batch verification
+    /// and discards any unaccepted tail tokens without requiring recurrent state rollback.
+    pub fn commit_draft_prefix(&mut self, vocab: &VocabProjection, accepted_count: usize) -> usize {
+        let take_n = accepted_count.min(self.splice_queue.len());
+        let accepted: Vec<u32> = self.splice_queue[..take_n].to_vec();
+        self.splice_queue.clear();
+        for tid in accepted {
+            self.accept_token(vocab, tid);
+        }
+        take_n
+    }
+
+    /// Encodes a pending sentence-boundary cross-domain whisper directly into SLM token IDs
+    /// and advances the rolling window when encodable.
+    pub fn poll_sentence_whisper_tokens(
+        &mut self,
+        store: &SpanStore,
+        vocab: &VocabProjection,
+    ) -> Vec<u32> {
+        let Some(text) = self.poll_sentence_whisper(store) else {
+            return Vec::new();
+        };
+        if let Some(tids) = vocab.encode_exact_bytes(text.as_bytes()) {
+            for &tid in &tids {
+                self.accept_token(vocab, tid);
+            }
+            tids
+        } else {
+            self.accept_raw_bytes(text.as_bytes());
+            Vec::new()
+        }
     }
 
     /// Pops any queued deterministic speculative splice tokens (`k-token` burst) for batch evaluation.
