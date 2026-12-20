@@ -1,13 +1,13 @@
 //! Bidirectional Epistemic Logit Resonance (`TurnSession`):
 //! 1. Template-Free / Minimal-Tag Micro-Prefill (`<= 128-256` tokens)
 //! 2. Entropy / Top-K Margin Collapse Sensor -> Zero-Token Mid-Stream Lookup
-//! 3. Top-16 Counterfactual Falsification Sieve (`-inf` burn on expired/contradictory branches)
+//! 3. Raw-Byte LCP-Sound Top-16 Counterfactual Falsification Sieve (handles mid-UTF-8 BPE byte-fallback)
 //! 4. Deterministic Speculative Span Splice (`k-token` chunk fast-forward)
 //! 5. Ghost-Logit Spreading Activation + Soft Associative Priming Field
 
 use crate::associative::{AssociativeHit, AssociativePrimingField, spread_ghost_logits};
 use crate::shard::{BibaTier, SpanStore};
-use crate::vocab::VocabProjection;
+use crate::vocab::{VocabProjection, trim_leading_ascii_space};
 
 /// Prefill formatting strategy tailored for diverse / experimental SLMs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +38,7 @@ impl PrefillMode {
 pub struct ResonanceConfig {
     /// Maximum UTF-8 byte budget for micro-prefill output (`default: 512`).
     pub max_prefill_bytes: usize,
-    /// Rolling generated UTF-8 byte window used for mid-stream lookup & prefix matching (`default: 96`).
+    /// Rolling generated raw byte window used for mid-stream lookup & prefix matching (`default: 96`).
     pub rolling_window_bytes: usize,
     /// Top-1 minus Top-2 logit margin threshold below which SLM hesitation triggers
     /// on-demand `.bshard` lookup & Ghost-Logit spreading activation (`default: 1.35`).
@@ -85,30 +85,37 @@ pub struct StepReport {
     pub queued_splice_tokens: usize,
 }
 
-/// Per-turn stateful session tracking rolling UTF-8 output, active working spans,
-/// associative priming field, Stigmergy entropy trajectory, and speculative splice queue.
+/// Per-turn stateful session tracking rolling raw bytes (UTF-8 & mid-char BPE byte-fallback safe),
+/// active working spans, associative priming field, Stigmergy trajectory, and reusable scratch buffers.
 #[derive(Debug, Clone)]
 pub struct TurnSession {
     config: ResonanceConfig,
-    rolling_utf8: Vec<u8>,
+    rolling_bytes: Vec<u8>,
     working_spans: Vec<u32>,
     priming: AssociativePrimingField,
     splice_queue: Vec<u32>,
     last_associative_source: Option<(u32, f32)>,
     last_hits: Vec<AssociativeHit>,
+    scratch_ranked: Vec<(u32, f32)>,
+    scratch_tids: Vec<u32>,
+    scratch_projected: Vec<u8>,
 }
 
 impl TurnSession {
     #[must_use]
     pub fn new(config: ResonanceConfig) -> Self {
+        let cap = config.rolling_window_bytes.max(128);
         Self {
             config,
-            rolling_utf8: Vec::with_capacity(128),
-            working_spans: Vec::new(),
+            rolling_bytes: Vec::with_capacity(cap),
+            working_spans: Vec::with_capacity(16),
             priming: AssociativePrimingField::new(),
-            splice_queue: Vec::new(),
+            splice_queue: Vec::with_capacity(16),
             last_associative_source: None,
             last_hits: Vec::new(),
+            scratch_ranked: Vec::with_capacity(65),
+            scratch_tids: Vec::with_capacity(64),
+            scratch_projected: Vec::with_capacity(128),
         }
     }
 
@@ -121,7 +128,7 @@ impl TurnSession {
         prompt: &str,
         mode: PrefillMode,
     ) -> String {
-        self.rolling_utf8.clear();
+        self.rolling_bytes.clear();
         self.splice_queue.clear();
         self.priming = AssociativePrimingField::new();
         self.last_associative_source = None;
@@ -129,7 +136,6 @@ impl TurnSession {
 
         self.working_spans = store.search_relevant(prompt, 6);
 
-        // Pre-prime immediate structural analogies (`A ~= C`) connected to prompt hits.
         let mut init_hits = Vec::new();
         for &nid in &self.working_spans {
             for edge in store.graph().neighbors(nid) {
@@ -176,9 +182,7 @@ impl TurnSession {
         out
     }
 
-    /// Core universal decode hook: reads `logits[0..V]` for epistemic hesitation & Ghost-Logits,
-    /// burns counterfactual Top-K branches, applies soft associative priming, and queues
-    /// deterministic `k-token` speculative splices when uniquely locked.
+    /// Core universal decode hook operating purely on raw byte prefixes and `logits[0..V]`.
     pub fn guide_logits(
         &mut self,
         store: &mut SpanStore,
@@ -197,16 +201,14 @@ impl TurnSession {
             return report;
         }
 
-        let ranked = extract_top_k(logits, k_scan);
-        if ranked.len() < 2 {
+        extract_top_k_into(logits, k_scan, &mut self.scratch_ranked);
+        if self.scratch_ranked.len() < 2 {
             return report;
         }
 
-        let top12_margin = (ranked[0].1 - ranked[1].1).max(0.0);
+        let top12_margin = (self.scratch_ranked[0].1 - self.scratch_ranked[1].1).max(0.0);
         report.top12_margin = top12_margin;
 
-        // Stigmergy reinforcement: if a prior associative bridge caused downstream margin to
-        // stabilize strongly (high confidence / entropy drop), reinforce that CSR path.
         if let Some((src_node, prev_margin)) = self.last_associative_source.take()
             && top12_margin > prev_margin + 1.0
         {
@@ -218,10 +220,10 @@ impl TurnSession {
         }
 
         // 1. Entropy / Margin Collapse Sensor -> Zero-Token Mid-Stream Lookup + Ghost Spreading
-        let window_str = String::from_utf8_lossy(&self.rolling_utf8).into_owned();
         if top12_margin <= self.config.hesitation_margin {
             report.hesitation_triggered = true;
-            for nid in store.search_relevant(&window_str, 4) {
+            let window_lossy = String::from_utf8_lossy(&self.rolling_bytes);
+            for nid in store.search_relevant(&window_lossy, 4) {
                 if !self.working_spans.contains(&nid) {
                     self.working_spans.push(nid);
                 }
@@ -230,7 +232,7 @@ impl TurnSession {
             let ghost_hits = spread_ghost_logits(
                 store,
                 vocab,
-                &ranked,
+                &self.scratch_ranked,
                 self.config.ghost_rank_range,
                 &self.working_spans,
             );
@@ -245,19 +247,30 @@ impl TurnSession {
             }
         }
 
-        // 2. Top-K Counterfactual Falsification Sieve (`O(K)` burn of expired / contradictory branches)
-        let check_k = self.config.falsification_top_k.min(ranked.len());
+        // 2. Raw-Byte LCP-Sound Top-K Counterfactual Falsification Sieve
+        let check_k = self
+            .config
+            .falsification_top_k
+            .min(self.scratch_ranked.len());
         let mut burned = 0usize;
-        for &(cand_tid, _) in &ranked[..check_k] {
-            if is_counterfactual_branch(store, vocab, &self.working_spans, &window_str, cand_tid) {
+        for idx in 0..check_k {
+            let cand_tid = self.scratch_ranked[idx].0;
+            if is_counterfactual_branch_bytes(
+                store,
+                vocab,
+                &self.working_spans,
+                &self.rolling_bytes,
+                cand_tid,
+                &mut self.scratch_projected,
+            ) {
                 logits[cand_tid as usize] = f32::NEG_INFINITY;
                 burned += 1;
             }
         }
         report.burned_branches = burned;
 
-        // 3. Active Verified Span Continuation Guidance (applied during hesitation or active prefix)
-        let mut locked_continuation: Option<Vec<u8>> = None;
+        // 3. Raw-Byte Active Verified Span Continuation Guidance (supports mid-UTF-8 byte-fallback)
+        let mut locked_span_id_and_offset: Option<(u32, usize)> = None;
         for &nid in &self.working_spans {
             let Some(sp) = store.span(nid) else {
                 continue;
@@ -265,15 +278,19 @@ impl TurnSession {
             if sp.biba < BibaTier::Verified {
                 continue;
             }
-            if let Some(rem_bytes) = match_active_span_remainder(
-                &window_str,
-                &sp.entity,
-                &sp.trigger_prefix,
-                &sp.active_value,
+            if let Some((rem_bytes, emitted_empty)) = match_active_span_remainder_bytes(
+                &self.rolling_bytes,
+                sp.entity.as_bytes(),
+                sp.trigger_prefix.as_bytes(),
+                sp.active_value.as_bytes(),
             ) {
-                let matching_tids = vocab.matching_continuation_tokens(rem_bytes);
+                vocab.write_matching_continuations(
+                    rem_bytes,
+                    emitted_empty,
+                    &mut self.scratch_tids,
+                );
                 if report.hesitation_triggered || burned > 0 {
-                    for &tid in &matching_tids {
+                    for &tid in &self.scratch_tids {
                         if let Some(slot) = logits.get_mut(tid as usize)
                             && slot.is_finite()
                         {
@@ -281,8 +298,9 @@ impl TurnSession {
                         }
                     }
                 }
-                if sp.biba >= BibaTier::Signed && locked_continuation.is_none() {
-                    locked_continuation = Some(rem_bytes.to_vec());
+                if sp.biba >= BibaTier::Signed && locked_span_id_and_offset.is_none() {
+                    let offset = sp.active_value.len() - rem_bytes.len();
+                    locked_span_id_and_offset = Some((nid, offset));
                 }
             }
         }
@@ -292,35 +310,37 @@ impl TurnSession {
         self.priming.step_decay(self.config.priming_retention);
 
         // 5. Deterministic Speculative Span Splice (`k-token` chunk fast-forward)
-        // If a Signed/Axiom span continuation is uniquely determined and agrees with the post-guidance
-        // argmax token, pre-queue the remaining tail tokens so the runtime can batch-evaluate in 1 pass.
         self.splice_queue.clear();
-        if let Some(rem) = locked_continuation
-            && let Some(full_tids) = vocab.encode_exact_bytes(&rem)
-            && full_tids.len() >= 2
-            && let Some(best_tid) = argmax_token(logits)
-            && best_tid == full_tids[0]
+        if let Some((nid, offset)) = locked_span_id_and_offset
+            && let Some(sp) = store.span(nid)
         {
-            self.splice_queue.extend_from_slice(&full_tids[1..]);
-            report.queued_splice_tokens = self.splice_queue.len();
+            let rem = &sp.active_value.as_bytes()[offset..];
+            if let Some(full_tids) = vocab.encode_exact_bytes(rem)
+                && full_tids.len() >= 2
+                && let Some(best_tid) = argmax_token(logits)
+                && best_tid == full_tids[0]
+            {
+                self.splice_queue.extend_from_slice(&full_tids[1..]);
+                report.queued_splice_tokens = self.splice_queue.len();
+            }
         }
 
         report
     }
 
-    /// Advances the rolling UTF-8 byte window when the runtime accepts `token_id`.
+    /// Advances the rolling raw byte window when the runtime accepts `token_id`.
     pub fn accept_token(&mut self, vocab: &VocabProjection, token_id: u32) {
         if let Some(bytes) = vocab.token_bytes(token_id) {
             self.accept_raw_bytes(bytes);
         }
     }
 
-    /// Advances the rolling UTF-8 window with raw bytes.
+    /// Advances the rolling raw byte window with arbitrary bytes (including partial multi-byte UTF-8).
     pub fn accept_raw_bytes(&mut self, bytes: &[u8]) {
-        self.rolling_utf8.extend_from_slice(bytes);
-        if self.rolling_utf8.len() > self.config.rolling_window_bytes {
-            let excess = self.rolling_utf8.len() - self.config.rolling_window_bytes;
-            self.rolling_utf8.drain(..excess);
+        self.rolling_bytes.extend_from_slice(bytes);
+        if self.rolling_bytes.len() > self.config.rolling_window_bytes {
+            let excess = self.rolling_bytes.len() - self.config.rolling_window_bytes;
+            self.rolling_bytes.drain(..excess);
         }
     }
 
@@ -336,9 +356,9 @@ impl TurnSession {
 
     /// Emits an optional 10-15 token associative micro-whisper when at a sentence boundary.
     pub fn poll_sentence_whisper(&mut self, store: &SpanStore) -> Option<String> {
-        if self.rolling_utf8.ends_with(b".\n")
-            || self.rolling_utf8.ends_with("。\n".as_bytes())
-            || self.rolling_utf8.ends_with("。".as_bytes())
+        if self.rolling_bytes.ends_with(b".\n")
+            || self.rolling_bytes.ends_with("。\n".as_bytes())
+            || self.rolling_bytes.ends_with("。".as_bytes())
         {
             return self.priming.take_sentence_whisper(store);
         }
@@ -347,7 +367,7 @@ impl TurnSession {
 
     #[must_use]
     pub fn rolling_window_lossy(&self) -> String {
-        String::from_utf8_lossy(&self.rolling_utf8).into_owned()
+        String::from_utf8_lossy(&self.rolling_bytes).into_owned()
     }
 
     #[must_use]
@@ -361,9 +381,9 @@ impl TurnSession {
     }
 }
 
-/// Partial selection of top `k` finite `(token_id, logit)` pairs in `O(V * log_small)` without sorting `V`.
-fn extract_top_k(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
-    let mut top: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
+/// Zero-allocation partial selection of top `k` finite `(token_id, logit)` pairs into `top`.
+pub(crate) fn extract_top_k_into(logits: &[f32], k: usize, top: &mut Vec<(u32, f32)>) {
+    top.clear();
     let mut min_in_top = f32::NEG_INFINITY;
 
     for (idx, &val) in logits.iter().enumerate() {
@@ -381,7 +401,6 @@ fn extract_top_k(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
             }
         }
     }
-    top
 }
 
 fn argmax_token(logits: &[f32]) -> Option<u32> {
@@ -396,26 +415,29 @@ fn argmax_token(logits: &[f32]) -> Option<u32> {
     best_idx
 }
 
-/// Checks if appending `cand_tid` to `window_str` enters a known expired/superseded value
-/// for an entity currently active in the rolling context.
-fn is_counterfactual_branch(
+/// Raw-byte LCP-sound counterfactual branch detector.
+///
+/// Guarantees:
+/// 1. **LCP Safety**: Any token whose byte projection `emitted + cand` remains a valid prefix
+///    of `active_value` (or extends `active_value` cleanly, e.g. with punctuation) is NEVER burned.
+/// 2. **Multi-BPE & Mid-UTF-8 Exhaustiveness**: Once `projected` diverges past `LCP(active, expired)`,
+///    any subword slice—including 1-byte UTF-8 fragments (`0xE6`, `0x97`, `0xA7`) or merged BPE pieces—
+///    matching an `expired_value` prefix (or containing `expired_value`) is deterministically burned.
+fn is_counterfactual_branch_bytes(
     store: &SpanStore,
     vocab: &VocabProjection,
     working_spans: &[u32],
-    window_str: &str,
+    window_bytes: &[u8],
     cand_tid: u32,
+    projected: &mut Vec<u8>,
 ) -> bool {
-    let Some(cand_bytes) = vocab.token_bytes(cand_tid) else {
+    let Some(raw_cand) = vocab.token_bytes(cand_tid) else {
         return false;
     };
-    let Ok(cand_str) = std::str::from_utf8(cand_bytes) else {
-        return false;
-    };
-    if cand_str.trim().is_empty() {
+    if trim_leading_ascii_space(raw_cand).is_empty() {
         return false;
     }
 
-    let win_lower = window_str.to_ascii_lowercase();
     for &nid in working_spans {
         let Some(sp) = store.span(nid) else {
             continue;
@@ -423,28 +445,38 @@ fn is_counterfactual_branch(
         if sp.biba < BibaTier::Verified || sp.expired_values.is_empty() {
             continue;
         }
-        // Require either entity or trigger_prefix to appear in the recent rolling window.
-        let ent_present =
-            !sp.entity.is_empty() && win_lower.contains(&sp.entity.to_ascii_lowercase());
-        let trig_present = !sp.trigger_prefix.trim().is_empty()
-            && win_lower.contains(&sp.trigger_prefix.trim().to_ascii_lowercase());
+        let ent_b = sp.entity.as_bytes();
+        let trig_trimmed = trim_ascii_spaces_both(sp.trigger_prefix.as_bytes());
+        let ent_present = !ent_b.is_empty() && bytes_contains_ascii_ci(window_bytes, ent_b);
+        let trig_present =
+            !trig_trimmed.is_empty() && bytes_contains_ascii_ci(window_bytes, trig_trimmed);
         if !ent_present && !trig_present {
             continue;
         }
 
-        // Determine how much of trigger_prefix/value has already been emitted at the tail of window_str.
-        let partial_val = extract_value_prefix_after_trigger(window_str, &sp.trigger_prefix);
-        let projected = format!("{partial_val}{}", cand_str.trim_start_matches(' '));
-        if projected.is_empty() {
+        let partial = extract_value_prefix_after_trigger_bytes(window_bytes, trig_trimmed);
+        let cand_effective = if partial.is_empty() {
+            trim_leading_ascii_space(raw_cand)
+        } else {
+            raw_cand
+        };
+        if cand_effective.is_empty() {
             continue;
         }
 
-        // Never burn a token that is ALSO a valid prefix of the active authoritative value!
-        if sp.active_value.starts_with(&projected) {
+        projected.clear();
+        projected.extend_from_slice(partial);
+        projected.extend_from_slice(cand_effective);
+
+        let active_b = sp.active_value.as_bytes();
+        // LCP Safety Invariant: never burn a token on the valid active_value trajectory!
+        if active_b.starts_with(projected) || projected.starts_with(active_b) {
             continue;
         }
+
         for expired in &sp.expired_values {
-            if expired.starts_with(&projected) || projected.starts_with(expired) {
+            let exp_b = expired.as_bytes();
+            if !exp_b.is_empty() && (exp_b.starts_with(projected) || projected.starts_with(exp_b)) {
                 return true;
             }
         }
@@ -452,39 +484,80 @@ fn is_counterfactual_branch(
     false
 }
 
-fn extract_value_prefix_after_trigger<'a>(window_str: &'a str, trigger_prefix: &str) -> &'a str {
-    let trig = trigger_prefix.trim();
-    if trig.is_empty() {
-        return "";
+fn trim_ascii_spaces_both(mut b: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = b.split_first() {
+        if first == b' ' {
+            b = rest;
+        } else {
+            break;
+        }
     }
-    if let Some(pos) = window_str.rfind(trig) {
-        let after = &window_str[pos + trig.len()..];
-        after.trim_start_matches(' ')
+    while let Some((&last, rest)) = b.split_last() {
+        if last == b' ' {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+#[must_use]
+pub(crate) fn bytes_contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+#[must_use]
+pub(crate) fn rfind_bytes_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    (0..=(haystack.len() - needle.len()))
+        .rev()
+        .find(|&i| haystack[i..i + needle.len()].eq_ignore_ascii_case(needle))
+}
+
+fn extract_value_prefix_after_trigger_bytes<'a>(
+    window_bytes: &'a [u8],
+    trig_trimmed: &[u8],
+) -> &'a [u8] {
+    if trig_trimmed.is_empty() {
+        return &[];
+    }
+    if let Some(pos) = rfind_bytes_ascii_ci(window_bytes, trig_trimmed) {
+        trim_leading_ascii_space(&window_bytes[pos + trig_trimmed.len()..])
     } else {
-        ""
+        &[]
     }
 }
 
-/// If `window_str` ends at `trigger_prefix` (plus 0 or more already-emitted prefix bytes of
-/// `active_value`), returns the remaining unemitted UTF-8 bytes of `active_value`.
-fn match_active_span_remainder<'a>(
-    window_str: &str,
-    entity: &str,
-    trigger_prefix: &str,
-    active_value: &'a str,
-) -> Option<&'a [u8]> {
-    let win_lower = window_str.to_ascii_lowercase();
-    if !entity.is_empty() && !win_lower.contains(&entity.to_ascii_lowercase()) {
+/// Returns `(unemitted_active_remainder, emitted_was_empty)` using raw byte matching
+/// so mid-UTF-8 multi-byte BPE byte-fallback continuations match seamlessly.
+fn match_active_span_remainder_bytes<'a>(
+    window_bytes: &[u8],
+    entity_bytes: &[u8],
+    trigger_bytes: &[u8],
+    active_bytes: &'a [u8],
+) -> Option<(&'a [u8], bool)> {
+    if !entity_bytes.is_empty() && !bytes_contains_ascii_ci(window_bytes, entity_bytes) {
         return None;
     }
-    let trig = trigger_prefix.trim();
+    let trig = trim_ascii_spaces_both(trigger_bytes);
     if trig.is_empty() {
         return None;
     }
-    let pos = window_str.rfind(trig)?;
-    let emitted = window_str[pos + trig.len()..].trim_start_matches(' ');
-    if emitted.len() < active_value.len() && active_value.starts_with(emitted) {
-        Some(&active_value.as_bytes()[emitted.len()..])
+    let pos = rfind_bytes_ascii_ci(window_bytes, trig)?;
+    let emitted = trim_leading_ascii_space(&window_bytes[pos + trig.len()..]);
+    if emitted.len() < active_bytes.len() && active_bytes.starts_with(emitted) {
+        Some((&active_bytes[emitted.len()..], emitted.is_empty()))
     } else {
         None
     }

@@ -287,4 +287,123 @@ mod tests {
         let budget_ms = if cfg!(debug_assertions) { 2500 } else { 95 };
         assert!(elapsed.as_millis() < budget_ms, "50k LSH took {elapsed:?}");
     }
+
+    #[test]
+    fn phase2_256k_flat_vocab_bind_and_zero_alloc_continuations() {
+        let mut raw_vocab: Vec<Vec<u8>> = Vec::with_capacity(256_000);
+        for i in 0..256_000u32 {
+            raw_vocab.push(format!("tok_{i:06x}").into_bytes());
+        }
+        let vp = VocabProjection::bind(&raw_vocab);
+        assert_eq!(vp.vocab_size(), 256_000);
+
+        let mut scratch = Vec::with_capacity(128);
+        vp.write_matching_continuations(b"tok_03e7ff", false, &mut scratch);
+        let cap_before = scratch.capacity();
+        let ptr_before = scratch.as_ptr();
+        assert!(!scratch.is_empty());
+
+        // Subsequent queries reuse the exact same allocation with 0 heap reallocations
+        vp.write_matching_continuations(b"tok_00001a", false, &mut scratch);
+        assert_eq!(scratch.capacity(), cap_before);
+        assert_eq!(scratch.as_ptr(), ptr_before);
+    }
+
+    #[test]
+    fn phase2_japanese_multibyte_utf8_mid_character_bpe_byte_fallback() {
+        // "新版" = [0xE6, 0x96, 0xB0, 0xE7, 0x89, 0x88]
+        // "旧版" = [0xE6, 0x97, 0xA7, 0xE7, 0x89, 0x88]
+        // Notice BOTH start with raw UTF-8 leading byte 0xE6!
+        let mut store = SpanStore::new();
+        store.add_span(
+            "エンジン",
+            "状態:",
+            "新版",
+            vec!["旧版".to_owned()],
+            vec![],
+            0,
+            BibaTier::Signed,
+        );
+        store.rebuild_graph(8);
+
+        let vocab_slices: &[&[u8]] = &[
+            "エンジン ".as_bytes(),
+            "状態:".as_bytes(),
+            &[0xE6],         // tid 2: shared leading byte of both 新 and 旧! (LCP = [0xE6])
+            &[0x96, 0xB0],   // tid 3: trailing 2 bytes of "新" (active)
+            &[0x97, 0xA7],   // tid 4: trailing 2 bytes of "旧" (expired!)
+            "版".as_bytes(), // tid 5: trailing "版"
+        ];
+        let vp = VocabProjection::bind(vocab_slices);
+        let mut sess = TurnSession::new(ResonanceConfig::default());
+        sess.prepare_turn(&store, &vp, "エンジン 状態:", PrefillMode::ZeroPrefill);
+        sess.accept_token(&vp, 0);
+        sess.accept_token(&vp, 1);
+
+        // Step A: at LCP byte [0xE6], tid 2 MUST NOT be burned because it is a valid prefix of "新版"!
+        let mut logits_lcp = vec![0.0f32, 0.0, 5.0, 1.0, 1.0, 1.0];
+        let rep_lcp = sess.guide_logits(&mut store, &vp, &mut logits_lcp);
+        assert_eq!(rep_lcp.burned_branches, 0);
+        assert!(logits_lcp[2].is_finite());
+
+        // Accept partial multi-byte UTF-8 byte [0xE6] (rolling_bytes now ends mid-codepoint!)
+        sess.accept_token(&vp, 2);
+
+        // Step B: mid-codepoint! tid 4 ([0x97, 0xA7] -> "旧") MUST be burned (-inf),
+        // while tid 3 ([0x96, 0xB0] -> "新") survives and queues tid 5 ("版") for speculative splice!
+        let mut logits_mid = vec![0.0f32, 0.0, 0.0, 4.5, 5.5, 0.0];
+        let rep_mid = sess.guide_logits(&mut store, &vp, &mut logits_mid);
+        assert_eq!(rep_mid.burned_branches, 1);
+        assert!(logits_mid[4].is_infinite() && logits_mid[4].is_sign_negative());
+        assert!(logits_mid[3].is_finite());
+        assert_eq!(rep_mid.queued_splice_tokens, 1);
+        assert_eq!(sess.drain_splice_tokens(&vp), vec![5]);
+    }
+
+    #[test]
+    fn phase2_lcp_safety_and_exhaustive_multi_bpe_path_falsification() {
+        let mut store = SpanStore::new();
+        store.add_span(
+            "Proto",
+            "rev=",
+            "v2.10.4",
+            vec!["v2.10.0".to_owned(), "v2.09.8".to_owned()],
+            vec![],
+            0,
+            BibaTier::Verified,
+        );
+        store.rebuild_graph(8);
+
+        // Redundant multi-granularity BPE dictionary covering 1-char, 2-char, 4-char, and full merges
+        let vp = VocabProjection::bind(&[
+            "v", "v2", "v2.", "v2.1", "v2.10",
+            "v2.10.", // tid 0..=5: all inside LCP("v2.10.4", "v2.10.0")!
+            "v2.0", "v2.09", "v2.09.8", // tid 6..=8: diverge at "v2.0..." -> expired!
+            "v2.10.0", "v2.10.0,", // tid 9..=10: diverge at ".0" -> expired!
+            "v2.10.4", "v2.10.4,", // tid 11..=12: valid active & active+punct!
+        ]);
+
+        let mut sess = TurnSession::new(ResonanceConfig::default());
+        sess.prepare_turn(&store, &vp, "Proto rev=", PrefillMode::ZeroPrefill);
+        sess.accept_raw_bytes(b"Proto rev=");
+
+        let mut logits = vec![3.0f32; vp.vocab_size()];
+        let rep = sess.guide_logits(&mut store, &vp, &mut logits);
+
+        // Every LCP prefix token (0..=5) and active token (11..=12) MUST survive untouched
+        for ok_tid in [0usize, 1, 2, 3, 4, 5, 11, 12] {
+            assert!(
+                logits[ok_tid].is_finite(),
+                "LCP/active token {ok_tid} falsely burned!"
+            );
+        }
+        // Every divergent expired subword path (6..=10) MUST be burned (-inf)
+        for bad_tid in [6usize, 7, 8, 9, 10] {
+            assert!(
+                logits[bad_tid].is_infinite() && logits[bad_tid].is_sign_negative(),
+                "expired BPE path {bad_tid} escaped burn!"
+            );
+        }
+        assert_eq!(rep.burned_branches, 5);
+    }
 }
