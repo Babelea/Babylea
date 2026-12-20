@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  rust-c11-python-gate:
+  rust-c11-python-eval-gate:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,13 +20,14 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy (strict zero-warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run Pure Rust workspace tests (debug & release)
+      - name: Run Pure Rust workspace & 10,000-iter adversarial fuzz tests
         run: |
           cargo test --workspace
           cargo test --workspace --release
-      - name: Build FFI libraries & run C11 debug/-DNDEBUG and Python ctypes gates
+      - name: Build release binaries, run microbenchmark, C11 (-DNDEBUG) & Python eval gates
         run: |
-          cargo build -p babylea-ffi --release
+          cargo build --workspace --release
+          ./target/release/babylea bench --quick
           gcc -std=c11 -Wall -Wextra -Werror -pedantic -Iinclude \
             examples/c_abi_smoke.c \
             target/release/libbabylea_ffi.a \
@@ -40,3 +41,4 @@ jobs:
             -o /tmp/llama_cpp_babylea_sampler
           /tmp/llama_cpp_babylea_sampler
           PYTHONPATH=python python3 -m unittest discover -s python -v
+          python3 eval/run_eval.py

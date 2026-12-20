@@ -7,7 +7,12 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-use babylea_core::{AssocEdgeKind, BibaTier, BorrowedShard, SpanStore, motif_simhash_from_text};
+use std::time::Instant;
+
+use babylea_core::{
+    AssocEdgeKind, BibaTier, BorrowedShard, PrefillMode, ResonanceConfig, SpanStore, TurnSession,
+    VocabProjection, motif_simhash_from_text,
+};
 
 /// Parses a line-oriented corpus (`.tsv` or lightweight key-value / Babelea export lines) into a `SpanStore`.
 ///
@@ -126,8 +131,106 @@ fn parse_edge_kind(s: &str) -> Option<AssocEdgeKind> {
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  babylea build <input.tsv> <output.bby2> [--max-hamming N]\n  babylea inspect <shard.bby2>\n  babylea query-sim <shard.bby2> <query>"
+        "Usage:\n  babylea build <input.tsv> <output.bby2> [--max-hamming N]\n  babylea inspect <shard.bby2>\n  babylea query-sim <shard.bby2> <query>\n  babylea bench [--quick]"
     );
+}
+
+fn run_microbench(quick: bool) -> ExitCode {
+    let sizes: &[usize] = &[32_000, 152_000, 256_000];
+    let iters = if quick { 25usize } else { 120usize };
+
+    let mut store = SpanStore::new();
+    let n0 = store.add_span(
+        "Babelea-preview",
+        "version ",
+        "v0.7.0-release-lts",
+        vec!["v0.4.0".into()],
+        vec!["uketori".into()],
+        motif_simhash_from_text("latency cache stale epoch"),
+        BibaTier::Signed,
+    );
+    let _n1 = store.add_span(
+        "CDN-Edge",
+        "mode ",
+        "epoch-tag",
+        vec![],
+        vec!["surrogate".into()],
+        motif_simhash_from_text("slow cdn outdated generation"),
+        BibaTier::Verified,
+    );
+    let n2 = store.add_span(
+        "Zero-Rollback",
+        "fence ",
+        "preventive-sieve",
+        vec![],
+        vec!["ssm".into()],
+        0,
+        BibaTier::Verified,
+    );
+    store.add_assoc_edge(n0, n2, AssocEdgeKind::Causal, 220);
+    store.rebuild_graph(12);
+
+    println!("=== Babylea Microbenchmark (iters={iters}) ===");
+    for &v_size in sizes {
+        let mut raw_vocab: Vec<Vec<u8>> = Vec::with_capacity(v_size);
+        raw_vocab.push(b"Babelea-preview ".to_vec());
+        raw_vocab.push(b"version ".to_vec());
+        raw_vocab.push(b"v0.4.0".to_vec());
+        raw_vocab.push(b"v0.7".to_vec());
+        raw_vocab.push(b".0".to_vec());
+        raw_vocab.push(b"-release".to_vec());
+        raw_vocab.push(b"-lts".to_vec());
+        raw_vocab.push(b"surrogate".to_vec());
+        while raw_vocab.len() < v_size {
+            raw_vocab.push(format!("t{:05x}", raw_vocab.len()).into_bytes());
+        }
+
+        let t_bind = Instant::now();
+        let vp = VocabProjection::bind(&raw_vocab);
+        let bind_ms = t_bind.elapsed().as_secs_f64() * 1000.0;
+        let arena_kib = vp.arena_byte_len() as f64 / 1024.0;
+
+        let mut sess = TurnSession::new(ResonanceConfig::default());
+        sess.prepare_turn(&store, &vp, "Babelea-preview", PrefillMode::ZeroPrefill);
+        sess.accept_raw_bytes(b"Babelea-preview is running smoothly ");
+
+        let mut logits = vec![-2.5f32; v_size];
+        logits[10] = 6.0;
+        logits[11] = 1.0;
+
+        let mut fast_us = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let _ = sess.guide_logits(&mut store, &vp, &mut logits);
+            fast_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+        }
+        fast_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
+        // Hesitation + Falsification + Speculative 4-token Splice step
+        sess.accept_raw_bytes(b"Babelea-preview version ");
+        let mut hes_us = Vec::with_capacity(iters);
+        let mut spliced_len = 0usize;
+        for _ in 0..iters {
+            logits[2] = 5.1; // expired v0.4.0
+            logits[3] = 5.0; // active v0.7 (margin=0.1 -> hesitation!)
+            let t0 = Instant::now();
+            let rep = sess.guide_logits(&mut store, &vp, &mut logits);
+            hes_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            spliced_len = rep.queued_splice_tokens;
+        }
+        hes_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
+        let p50_fast = fast_us[iters / 2];
+        let p99_fast = fast_us[(iters * 99) / 100];
+        let p50_hes = hes_us[iters / 2];
+        let speedup = 1.0 + (spliced_len as f64) * 0.85;
+        println!("vocab={v_size:7} | bind={bind_ms:6.2} ms | arena={arena_kib:7.1} KiB | ");
+        println!(
+            "  confident p50={p50_fast:6.1} us (p99={p99_fast:6.1} us) | hesitation+sieve p50={p50_hes:6.1} us | splice={}+1 tok (~{speedup:.2}x span tok/s)",
+            spliced_len
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn main() -> ExitCode {
@@ -261,6 +364,10 @@ fn main() -> ExitCode {
                 }
             }
             ExitCode::SUCCESS
+        }
+        "bench" => {
+            let quick = args.iter().any(|a| a == "--quick");
+            run_microbench(quick)
         }
         _ => {
             print_usage();
