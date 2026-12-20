@@ -5,6 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::resonance::bytes_contains_ascii_ci;
+use crate::scope_ac::EntityScopeMatcher;
+
 /// 5-tier Biba integrity level governing factual authority and falsification power.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -774,6 +777,7 @@ impl<'a> BorrowedShard<'a> {
         }
         store.pending_edges = edges.clone();
         store.graph = CsrAssocGraph::build(self.span_count as usize, edges);
+        store.scope_matcher = EntityScopeMatcher::build(&store.spans);
         store.graph_dirty = false;
         store
     }
@@ -817,6 +821,7 @@ pub struct SpanStore {
     spans: Vec<FactSpan>,
     pending_edges: Vec<(u32, u32, AssocEdgeKind, u8)>,
     graph: CsrAssocGraph,
+    scope_matcher: EntityScopeMatcher,
     graph_dirty: bool,
 }
 
@@ -894,6 +899,7 @@ impl SpanStore {
         }
 
         self.graph = CsrAssocGraph::build(n, all_edges);
+        self.scope_matcher = EntityScopeMatcher::build(&self.spans);
         self.graph_dirty = false;
     }
 
@@ -914,6 +920,46 @@ impl SpanStore {
 
     pub fn graph_mut(&mut self) -> &mut CsrAssocGraph {
         &mut self.graph
+    }
+
+    #[must_use]
+    pub fn scope_matcher(&self) -> &EntityScopeMatcher {
+        &self.scope_matcher
+    }
+
+    /// Zero-String-allocation byte-window lookup writing up to `limit` matching span IDs into `out`.
+    pub fn search_relevant_bytes_into(&self, window: &[u8], limit: usize, out: &mut Vec<u32>) {
+        out.clear();
+        if window.is_empty() || limit == 0 {
+            return;
+        }
+        let mut best: [(u32, u32); 8] = [(0, u32::MAX); 8];
+        let cap = limit.min(8);
+        for sp in &self.spans {
+            let mut score = 0u32;
+            let eb = sp.entity.as_bytes();
+            if !eb.is_empty() && bytes_contains_ascii_ci(window, eb) {
+                score += 100 + (eb.len().min(64) as u32);
+            }
+            let tb = sp.trigger_prefix.trim().as_bytes();
+            if !tb.is_empty() && bytes_contains_ascii_ci(window, tb) {
+                score += 45;
+            }
+            if score > 0 {
+                score += (sp.biba as u32) * 10;
+                for slot in best.iter_mut().take(cap) {
+                    if score > slot.0 {
+                        *slot = (score, sp.id);
+                        break;
+                    }
+                }
+            }
+        }
+        for &(sc, id) in best.iter().take(cap) {
+            if sc > 0 && id != u32::MAX && !out.contains(&id) {
+                out.push(id);
+            }
+        }
     }
 
     /// Deterministic UTF-8 substring & token match against `text`, ranked by Biba tier

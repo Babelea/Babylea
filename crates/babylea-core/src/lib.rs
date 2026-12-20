@@ -8,11 +8,13 @@
 
 pub mod associative;
 pub mod resonance;
+pub mod scope_ac;
 pub mod shard;
 pub mod vocab;
 
 pub use associative::{AssociativeHit, AssociativePrimingField};
 pub use resonance::{PrefillMode, ResonanceConfig, StepReport, TurnSession};
+pub use scope_ac::{EntityScopeMatcher, ScopedEntityMatch};
 pub use shard::{
     ArenaStrIter, AssocEdgeKind, BibaTier, BorrowedShard, BorrowedSpanView, CsrAssocGraph, CsrEdge,
     FactSpan, MotifLshIndex, ShardError, SpanStore, crc32_ieee, extract_relational_skeleton,
@@ -405,5 +407,113 @@ mod tests {
             );
         }
         assert_eq!(rep.burned_branches, 5);
+    }
+
+    #[test]
+    fn phase3_logit_scale_invariance_across_0_2x_to_5_0x() {
+        let mut store = sample_store();
+        let vp = VocabProjection::bind(&["the", "is", " ", "uketori", "cache", "v0.7.0"]);
+
+        let base_dist = [-1.5f32, 2.4, 2.1, 0.8, 0.6, -0.4];
+        let mut margins = Vec::new();
+        let mut triggers = Vec::new();
+
+        for &scale in &[0.2f32, 1.0, 5.0] {
+            let mut sess = TurnSession::new(ResonanceConfig::default());
+            sess.prepare_turn(&store, &vp, "L1-Cache-Coherency", PrefillMode::ZeroPrefill);
+            sess.accept_raw_bytes(b"L1-Cache-Coherency fix: ");
+            let mut scaled_logits: Vec<f32> = base_dist.iter().map(|&z| z * scale + 10.0).collect();
+            let rep = sess.guide_logits(&mut store, &vp, &mut scaled_logits);
+            margins.push(rep.normalized_margin);
+            triggers.push(rep.hesitation_triggered);
+        }
+
+        // Scale-normalized margin and hesitation firing must be invariant across 0.2x, 1.0x, and 5.0x!
+        assert!((margins[0] - margins[1]).abs() < 1e-4);
+        assert!((margins[1] - margins[2]).abs() < 1e-4);
+        assert_eq!(triggers[0], triggers[1]);
+        assert_eq!(triggers[1], triggers[2]);
+        assert!(triggers[0]);
+    }
+
+    #[test]
+    fn phase3_aho_corasick_multi_entity_nearest_scope_falsification() {
+        let mut store = SpanStore::new();
+        // Shorter prefix entity: Babelea (active = v0.4.0, expired = v0.3.0)
+        store.add_span(
+            "Babelea",
+            "version ",
+            "v0.4.0",
+            vec!["v0.3.0".to_owned()],
+            vec![],
+            0,
+            BibaTier::Signed,
+        );
+        // Longer overlapping entity: Babelea-preview (active = v0.7.0, expired = v0.4.0)
+        store.add_span(
+            "Babelea-preview",
+            "version ",
+            "v0.7.0",
+            vec!["v0.4.0".to_owned()],
+            vec![],
+            0,
+            BibaTier::Signed,
+        );
+        store.rebuild_graph(8);
+
+        let vp = VocabProjection::bind(&["v0.3.0", "v0.4.0", "v0.7.0", "other"]);
+        let mut sess = TurnSession::new(ResonanceConfig::default());
+        sess.prepare_turn(
+            &store,
+            &vp,
+            "Compare Babelea-preview and Babelea",
+            PrefillMode::ZeroPrefill,
+        );
+
+        // Sentence mentions Babelea-preview (v0.7.0) FIRST, then switches subject to Babelea!
+        // At cursor "Babelea version ", "v0.4.0" (tid 1) MUST BE ALLOWED (not burned by Babelea-preview!),
+        // while Babelea's own expired "v0.3.0" (tid 0) MUST BE BURNED!
+        sess.accept_raw_bytes(b"Unlike Babelea-preview version v0.7.0, mainline Babelea version ");
+        let mut logits_main = vec![4.5f32, 4.8, 2.0, 0.0];
+        let rep_main = sess.guide_logits(&mut store, &vp, &mut logits_main);
+        assert_eq!(rep_main.burned_branches, 1);
+        assert!(logits_main[0].is_infinite() && logits_main[0].is_sign_negative()); // v0.3.0 burned
+        assert!(logits_main[1].is_finite()); // v0.4.0 preserved for mainline Babelea!
+
+        // Now switch subject back to Babelea-preview -> "v0.4.0" (tid 1) MUST NOW BE BURNED!
+        sess.accept_raw_bytes(b"v0.4.0, whereas Babelea-preview version ");
+        let mut logits_prev = vec![1.0f32, 5.2, 4.9, 0.0];
+        let rep_prev = sess.guide_logits(&mut store, &vp, &mut logits_prev);
+        assert_eq!(rep_prev.burned_branches, 1);
+        assert!(logits_prev[1].is_infinite() && logits_prev[1].is_sign_negative()); // v0.4.0 burned!
+        assert!(logits_prev[2].is_finite()); // v0.7.0 preserved!
+    }
+
+    #[test]
+    fn phase3_152k_vocab_zero_reallocation_hot_path() {
+        let mut store = sample_store();
+        let mut raw_vocab: Vec<Vec<u8>> = Vec::with_capacity(152_000);
+        for i in 0..152_000u32 {
+            raw_vocab.push(format!("w{i}").into_bytes());
+        }
+        let vp = VocabProjection::bind(&raw_vocab);
+
+        let mut sess = TurnSession::new(ResonanceConfig::default());
+        sess.prepare_turn(&store, &vp, "Babelea-preview", PrefillMode::ZeroPrefill);
+        sess.accept_raw_bytes(b"Babelea-preview is fast ");
+
+        let mut logits = vec![-3.0f32; 152_000];
+        logits[10] = 6.0;
+        logits[11] = 1.0; // Confident grammar step
+
+        // Warm once, capture exact scratch capacities, then run 10 steps verifying 0 growth!
+        let _ = sess.guide_logits(&mut store, &vp, &mut logits);
+        let caps_before = sess.scratch_capacities();
+        for step in 0..10u32 {
+            logits[10] = 6.0 + (step as f32) * 0.01;
+            let _ = sess.guide_logits(&mut store, &vp, &mut logits);
+            sess.accept_token(&vp, 10);
+        }
+        assert_eq!(sess.scratch_capacities(), caps_before);
     }
 }
