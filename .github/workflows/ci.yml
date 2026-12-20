@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  rust-and-c11-gate:
+  rust-c11-python-gate:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,14 +20,23 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy (strict zero-warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run Pure Rust workspace tests
-        run: cargo test --workspace
-      - name: Build static FFI library and run C11 ABI smoke gate
+      - name: Run Pure Rust workspace tests (debug & release)
         run: |
-          cargo build -p babylea-ffi
-          gcc -std=c11 -Wall -Wextra -Werror -Iinclude \
+          cargo test --workspace
+          cargo test --workspace --release
+      - name: Build FFI libraries & run C11 debug/-DNDEBUG and Python ctypes gates
+        run: |
+          cargo build -p babylea-ffi --release
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic -Iinclude \
             examples/c_abi_smoke.c \
-            target/debug/libbabylea_ffi.a \
+            target/release/libbabylea_ffi.a \
             -lpthread -ldl -lm \
-            -o examples/c_abi_smoke
-          ./examples/c_abi_smoke
+            -o /tmp/c_abi_smoke
+          /tmp/c_abi_smoke
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic -O2 -DNDEBUG -Iinclude \
+            examples/llama_cpp_babylea_sampler.c \
+            target/release/libbabylea_ffi.a \
+            -lpthread -ldl -lm \
+            -o /tmp/llama_cpp_babylea_sampler
+          /tmp/llama_cpp_babylea_sampler
+          PYTHONPATH=python python3 -m unittest discover -s python -v

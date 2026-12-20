@@ -4,7 +4,8 @@
 use std::slice;
 
 use babylea_core::{
-    AssocEdgeKind, BibaTier, PrefillMode, ResonanceConfig, SpanStore, TurnSession, VocabProjection,
+    AssocEdgeKind, BibaTier, PrefillMode, ResonanceConfig, SpanStore, SplicePolicy, TurnSession,
+    VocabProjection,
 };
 
 /// Opaque handle to a `SpanStore`.
@@ -27,8 +28,12 @@ pub struct BabyleaSession {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BabyleaStepReport {
     pub top12_margin: f32,
+    pub normalized_margin: f32,
+    pub top_k_entropy: f32,
+    pub associative_gain: f32,
     pub hesitation_triggered: u8,
     pub burned_branches: u32,
+    pub penalized_branches: u32,
     pub associative_hits: u32,
     pub queued_splice_tokens: u32,
 }
@@ -40,7 +45,7 @@ pub extern "C" fn babylea_store_new() -> *mut BabyleaStore {
     }))
 }
 
-/// Deserializes a `.bby1` CRC32-verified binary shard from memory.
+/// Deserializes a `.bby1` or `.bby2` CRC32-verified binary shard from memory.
 ///
 /// # Safety
 /// `data` must point to `len` readable bytes if `len > 0`.
@@ -209,6 +214,25 @@ pub extern "C" fn babylea_session_new() -> *mut BabyleaSession {
     }))
 }
 
+/// Configures the session's 2-stage `SplicePolicy` (`0=Disabled`, `1=SignedExactPin`, `2=VerifiedBatchDraft`).
+///
+/// # Safety
+/// `session` must be a valid `BabyleaSession` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn babylea_session_set_splice_policy(
+    session: *mut BabyleaSession,
+    splice_policy: u8,
+) -> i32 {
+    let Some(sess) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let Some(policy) = SplicePolicy::from_u8(splice_policy) else {
+        return -2;
+    };
+    sess.inner.set_splice_policy(policy);
+    0
+}
+
 /// Prepares a new turn and writes up to `out_cap` UTF-8 prefill bytes into `out_buf`,
 /// returning the number of bytes written (or negative error code).
 ///
@@ -285,8 +309,12 @@ pub unsafe extern "C" fn babylea_guide_logits(
     if let Some(dst) = unsafe { out_report.as_mut() } {
         *dst = BabyleaStepReport {
             top12_margin: rep.top12_margin,
+            normalized_margin: rep.normalized_margin,
+            top_k_entropy: rep.top_k_entropy,
+            associative_gain: rep.associative_gain,
             hesitation_triggered: u8::from(rep.hesitation_triggered),
             burned_branches: rep.burned_branches as u32,
+            penalized_branches: rep.penalized_branches as u32,
             associative_hits: rep.associative_hits as u32,
             queued_splice_tokens: rep.queued_splice_tokens as u32,
         };
@@ -294,7 +322,7 @@ pub unsafe extern "C" fn babylea_guide_logits(
     0
 }
 
-/// Advances the session's rolling UTF-8 window when the SLM runtime accepts `token_id`.
+/// Advances the session's rolling raw byte window when the SLM runtime accepts `token_id`.
 ///
 /// # Safety
 /// `session` and `vocab` must be valid pointers.
@@ -314,7 +342,7 @@ pub unsafe extern "C" fn babylea_accept_token(
     0
 }
 
-/// Drains up to `out_cap` queued deterministic speculative splice token IDs (`k-token` fast-forward)
+/// Drains up to `out_cap` queued deterministic Exact-Pin splice token IDs (`k-token` fast-forward)
 /// into `out_tokens`, advancing the rolling window automatically.
 ///
 /// # Safety
@@ -339,6 +367,85 @@ pub unsafe extern "C" fn babylea_drain_splice_tokens(
     let n = drained.len().min(out_cap);
     unsafe {
         std::ptr::copy_nonoverlapping(drained.as_ptr(), out_tokens, n);
+    }
+    n
+}
+
+/// Peeks queued speculative draft tokens without advancing rolling state (for `VerifiedBatchDraft` mode).
+///
+/// # Safety
+/// `session` and `out_tokens[0..out_cap]` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn babylea_peek_draft_tokens(
+    session: *const BabyleaSession,
+    out_tokens: *mut u32,
+    out_cap: usize,
+) -> usize {
+    let Some(sess) = (unsafe { session.as_ref() }) else {
+        return 0;
+    };
+    if out_tokens.is_null() || out_cap == 0 {
+        return 0;
+    }
+    let draft = sess.inner.peek_draft_tokens();
+    let n = draft.len().min(out_cap);
+    unsafe {
+        std::ptr::copy_nonoverlapping(draft.as_ptr(), out_tokens, n);
+    }
+    n
+}
+
+/// Commits the first `accepted_count` speculative draft tokens after host batch verification,
+/// clearing any rejected remainder without state rollback.
+///
+/// # Safety
+/// `session` and `vocab` must be valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn babylea_commit_draft_prefix(
+    session: *mut BabyleaSession,
+    vocab: *const BabyleaVocab,
+    accepted_count: usize,
+) -> usize {
+    let Some(sess) = (unsafe { session.as_mut() }) else {
+        return 0;
+    };
+    let Some(voc) = (unsafe { vocab.as_ref() }) else {
+        return 0;
+    };
+    sess.inner.commit_draft_prefix(&voc.inner, accepted_count)
+}
+
+/// Polls sentence-boundary cross-domain structural analogy whisper tokens (`[連想: ...]`),
+/// advancing the rolling window if emitted.
+///
+/// # Safety
+/// `session`, `store`, `vocab`, and `out_tokens[0..out_cap]` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn babylea_poll_whisper_tokens(
+    session: *mut BabyleaSession,
+    store: *const BabyleaStore,
+    vocab: *const BabyleaVocab,
+    out_tokens: *mut u32,
+    out_cap: usize,
+) -> usize {
+    let Some(sess) = (unsafe { session.as_mut() }) else {
+        return 0;
+    };
+    let Some(st) = (unsafe { store.as_ref() }) else {
+        return 0;
+    };
+    let Some(voc) = (unsafe { vocab.as_ref() }) else {
+        return 0;
+    };
+    if out_tokens.is_null() || out_cap == 0 {
+        return 0;
+    }
+    let tids = sess
+        .inner
+        .poll_sentence_whisper_tokens(&st.inner, &voc.inner);
+    let n = tids.len().min(out_cap);
+    unsafe {
+        std::ptr::copy_nonoverlapping(tids.as_ptr(), out_tokens, n);
     }
     n
 }

@@ -16,7 +16,7 @@ pub mod vocab;
 pub use associative::{
     AssociativeHit, AssociativePrimingField, EpistemicModeWeights, compute_epistemic_mode_weights,
 };
-pub use resonance::{PrefillMode, ResonanceConfig, StepReport, TurnSession};
+pub use resonance::{PrefillMode, ResonanceConfig, SplicePolicy, StepReport, TurnSession};
 pub use scope_ac::{EntityScopeMatcher, ScopedEntityMatch};
 pub use shard::{
     ArenaStrIter, AssocEdgeKind, BibaTier, BorrowedShard, BorrowedSpanView, CsrAssocGraph, CsrEdge,

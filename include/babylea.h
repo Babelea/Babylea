@@ -25,14 +25,23 @@ extern "C" {
 #define BABYLEA_PREFILL_COMPLETION 1
 #define BABYLEA_PREFILL_TAGGED     2
 
+/* 2-stage Speculative Span Splice policies */
+#define BABYLEA_SPLICE_DISABLED             0
+#define BABYLEA_SPLICE_SIGNED_EXACT_PIN     1
+#define BABYLEA_SPLICE_VERIFIED_BATCH_DRAFT 2
+
 typedef struct BabyleaStore BabyleaStore;
 typedef struct BabyleaVocab BabyleaVocab;
 typedef struct BabyleaSession BabyleaSession;
 
 typedef struct BabyleaStepReport {
     float    top12_margin;
+    float    normalized_margin;
+    float    top_k_entropy;
+    float    associative_gain;
     uint8_t  hesitation_triggered;
     uint32_t burned_branches;
+    uint32_t penalized_branches;
     uint32_t associative_hits;
     uint32_t queued_splice_tokens;
 } BabyleaStepReport;
@@ -71,6 +80,7 @@ BabyleaVocab *babylea_vocab_bind(
 void babylea_vocab_free(BabyleaVocab *vocab);
 
 BabyleaSession *babylea_session_new(void);
+int32_t         babylea_session_set_splice_policy(BabyleaSession *session, uint8_t splice_policy);
 
 ptrdiff_t babylea_prepare_turn(
     BabyleaSession       *session,
@@ -100,6 +110,26 @@ int32_t babylea_accept_token(
 
 size_t babylea_drain_splice_tokens(
     BabyleaSession     *session,
+    const BabyleaVocab *vocab,
+    uint32_t           *out_tokens,
+    size_t              out_cap
+);
+
+size_t babylea_peek_draft_tokens(
+    const BabyleaSession *session,
+    uint32_t             *out_tokens,
+    size_t                out_cap
+);
+
+size_t babylea_commit_draft_prefix(
+    BabyleaSession     *session,
+    const BabyleaVocab *vocab,
+    size_t              accepted_count
+);
+
+size_t babylea_poll_whisper_tokens(
+    BabyleaSession     *session,
+    const BabyleaStore *store,
     const BabyleaVocab *vocab,
     uint32_t           *out_tokens,
     size_t              out_cap
