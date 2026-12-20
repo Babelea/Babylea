@@ -1,0 +1,16 @@
+[package]
+name = "babylea-cli"
+description = "Zero-dependency CLI compiler, zero-copy .bby2 inspector, and Babelea corpus importer for Babylea"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "babylea"
+path = "src/main.rs"
+
+[dependencies]
+babylea-core = { path = "../babylea-core" }

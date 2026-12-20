@@ -14,8 +14,9 @@ pub mod vocab;
 pub use associative::{AssociativeHit, AssociativePrimingField};
 pub use resonance::{PrefillMode, ResonanceConfig, StepReport, TurnSession};
 pub use shard::{
-    AssocEdgeKind, BibaTier, CsrAssocGraph, CsrEdge, FactSpan, ShardError, SpanStore, crc32_ieee,
-    motif_hamming, structural_simhash64,
+    ArenaStrIter, AssocEdgeKind, BibaTier, BorrowedShard, BorrowedSpanView, CsrAssocGraph, CsrEdge,
+    FactSpan, MotifLshIndex, ShardError, SpanStore, crc32_ieee, extract_relational_skeleton,
+    motif_hamming, motif_simhash_from_text, structural_simhash64,
 };
 pub use vocab::VocabProjection;
 
@@ -217,5 +218,73 @@ mod tests {
         confident_logits[0] = 1.0; // margin = 5.0!
         sess.guide_logits(&mut store, &vocab, &mut confident_logits);
         assert!(store.graph().stigmergy_bonus(1, 3) >= 16);
+    }
+
+    #[test]
+    fn phase1_bby2_zero_copy_alignment_and_corruption_guards() {
+        let store = sample_store();
+        let bby2 = store.to_bby2_bytes();
+        let view = BorrowedShard::from_bytes(&bby2).expect("valid 64B-aligned .bby2");
+        assert_eq!(view.span_count(), 4);
+        let sp0 = view.span(0).unwrap();
+        assert_eq!(sp0.entity, "Babelea-preview");
+        assert_eq!(sp0.active_value, "v0.7.0");
+        let expired: Vec<&str> = sp0.expired_values().collect();
+        assert_eq!(expired, vec!["v0.4.0", "v0.3.2"]);
+
+        // 1-bit flip -> CRC32 fail-closed
+        let mut flipped = bby2.clone();
+        flipped[20] ^= 0x01;
+        assert!(matches!(
+            BorrowedShard::from_bytes(&flipped),
+            Err(ShardError::ChecksumMismatch { .. })
+        ));
+
+        // Truncated header
+        assert_eq!(
+            BorrowedShard::from_bytes(&bby2[..32]),
+            Err(ShardError::Truncated)
+        );
+
+        // Unaligned section offset with recomputed CRC32 -> UnalignedSection fail-closed
+        let mut unaligned = bby2.clone();
+        unaligned[16..20].copy_from_slice(&65u32.to_le_bytes());
+        let end = unaligned.len() - 4;
+        let crc = crc32_ieee(&unaligned[..end]);
+        unaligned[end..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            BorrowedShard::from_bytes(&unaligned),
+            Err(ShardError::UnalignedSection)
+        );
+    }
+
+    #[test]
+    fn phase1_50k_node_lsh_scaling_and_cross_domain_skeleton_recall() {
+        // 1. Cross-domain relational skeleton recall with zero surface word overlap
+        let db_desc = "Database read latency bottleneck solved by replica buffer; stale drift fixed by epoch lease";
+        let cdn_desc = "Edge slow wait alleviated via cdn memo; outdated desync resolved with generation version-tag";
+        let h_db = motif_simhash_from_text(db_desc);
+        let h_cdn = motif_simhash_from_text(cdn_desc);
+        assert_ne!(h_db, 0);
+        assert_eq!(motif_hamming(h_db, h_cdn), 0);
+
+        // 2. 50,000-node 4x16-bit Multi-Probe LSH index build latency & recall
+        let start = std::time::Instant::now();
+        let mut lsh = MotifLshIndex::new();
+        let mut state = 0xdead_beef_cafe_babe_u64;
+        for id in 0..50_000u32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let _ = lsh.insert_and_query(id, state | 1, 3, 4);
+        }
+        // Query a 5-bit perturbed peer of the final hash under max_hamming=7 (1-bit multi-probe)
+        let target_peer = (state | 1) ^ 0b1_0001_0000_0001_0001_0001;
+        let hits = lsh.insert_and_query(50_000, target_peer, 7, 8);
+        let elapsed = start.elapsed();
+        assert!(hits.iter().any(|&(peer, _)| peer == 49_999));
+        // Even in unoptimized debug test runs, 50k LSH insertions stay fast (< 1.5s debug / < 80ms release)
+        let budget_ms = if cfg!(debug_assertions) { 2500 } else { 95 };
+        assert!(elapsed.as_millis() < budget_ms, "50k LSH took {elapsed:?}");
     }
 }

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/babylea-core",
     "crates/babylea-ffi",
+    "crates/babylea-cli",
 ]
 
 [workspace.package]
