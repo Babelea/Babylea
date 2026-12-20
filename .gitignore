@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.o
+*.so
+*.dylib
+*.dll
+*.a
+/examples/c_abi_smoke

@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-and-c11-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (strict zero-warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Pure Rust workspace tests
+        run: cargo test --workspace
+      - name: Build static FFI library and run C11 ABI smoke gate
+        run: |
+          cargo build -p babylea-ffi
+          gcc -std=c11 -Wall -Wextra -Werror -Iinclude \
+            examples/c_abi_smoke.c \
+            target/debug/libbabylea_ffi.a \
+            -lpthread -ldl -lm \
+            -o examples/c_abi_smoke
+          ./examples/c_abi_smoke

@@ -1,0 +1,15 @@
+[package]
+name = "babylea-ffi"
+description = "Thin zero-dependency C11 ABI wrapper for Babylea (llama.cpp, candle, custom SSM/MoE runtimes, and Python ctypes)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+babylea-core = { path = "../babylea-core" }

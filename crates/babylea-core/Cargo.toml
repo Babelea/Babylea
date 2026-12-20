@@ -1,0 +1,11 @@
+[package]
+name = "babylea-core"
+description = "Zero-dependency, architecture-agnostic deterministic knowledge & associative logit exoskeleton for local SLMs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
